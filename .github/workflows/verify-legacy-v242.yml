@@ -1,0 +1,40 @@
+name: Verifica ponte legacy e GitHub pubblico
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/verify-legacy-v242.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Controlla endpoint storici senza redirect
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in latest.json v242.stupdate; do
+            code="$(curl --silent --show-error --retry 3 --max-time 90 --proto '=https' --header 'Accept-Encoding: identity' --header 'Cache-Control: no-cache' --output "$name" --write-out '%{http_code}' "https://webinsolito.vercel.app/updates/stampa-tagliandi/$name")"
+            test "$code" = 200
+            echo "$name: HTTP $code senza redirect"
+          done
+          sha256sum --check <<'SUMS'
+          9badb033868a0cf8c71b89fbcd697a7038d6da49e42436971a20ab3c0c49ea5a  v242.stupdate
+          e30a2f4ac8895dcd7b8944e1962962462c34509a1c968bb8bccef243811e4212  latest.json
+          SUMS
+          curl --fail --silent --show-error --max-time 45 --output old-v238.stupdate 'https://webinsolito.vercel.app/updates/stampa-tagliandi/v238.stupdate'
+          python3 - <<'PY'
+          import base64, json, hashlib
+          j=json.load(open('old-v238.stupdate'))
+          assert hashlib.sha256(base64.b64decode(j['Payload'])).hexdigest()=='57d051fdf7a418590d9068c2d8e88d5dc3e76732be68c1c47d661ac006c6b6ff'
+          print('Pacchetto storico 238 invariato')
+          PY
+          curl --fail --silent --show-error --max-time 30 --output /dev/null 'https://webinsolito.vercel.app/'
+          echo 'Homepage HTTP OK'
+          for name in latest.json v242.stupdate; do
+            curl --fail --silent --show-error --location --max-time 90 --proto '=https' --proto-redir '=https' --output "github-$name" "https://github.com/webinsolito/etichette-collaudi-updates/releases/latest/download/$name"
+            cmp "$name" "github-$name"
+          done
+          echo 'Canale storico e GitHub: 2/2 byte-identical'
