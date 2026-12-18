@@ -1,19 +1,9 @@
 name: Prepara release Build 242
 on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stage-v242.yml']
   workflow_dispatch:
-    inputs:
-      setup_url:
-        description: HTTPS URL del setup originale
-        required: true
-        type: string
-      update_url:
-        description: HTTPS URL del pacchetto aggiornamento originale
-        required: true
-        type: string
-      manifest_url:
-        description: HTTPS URL del manifesto originale
-        required: true
-        type: string
 permissions:
   contents: write
 concurrency:
@@ -23,30 +13,48 @@ jobs:
   stage:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
-      - name: Download e controllo integrità
+      - name: Ricostruisci i tre originali firmati
         shell: bash
-        env:
-          SETUP_URL: ${{ inputs.setup_url }}
-          UPDATE_URL: ${{ inputs.update_url }}
-          MANIFEST_URL: ${{ inputs.manifest_url }}
         run: |
           set -euo pipefail
           mkdir -p assets
           cd assets
-          curl --fail --silent --show-error --location --max-redirs 5 --proto '=https' --proto-redir '=https' --max-time 120 --max-filesize 67108864 --output Etichette_Collaudi_Setup.exe -- "$SETUP_URL"
-          curl --fail --silent --show-error --location --max-redirs 5 --proto '=https' --proto-redir '=https' --max-time 120 --max-filesize 67108864 --output v242.stupdate -- "$UPDATE_URL"
-          curl --fail --silent --show-error --location --max-redirs 5 --proto '=https' --proto-redir '=https' --max-time 120 --max-filesize 4096 --output latest.json -- "$MANIFEST_URL"
-          sha256sum --check <<'SUMS'
+          : > Etichette_Collaudi_Setup.exe
+          for sha in 095191030adde4ec33cbe95ccd9073895ca27a24 d6971c6d1bd25e97aeda63706200e99878a3aad5 102c4ba6733d4348e7499b61dd8156bf4cdaaa65 f578529573e25799dc1ab78029621b6f59a062c7 6ea2b9d8a17b004d05f5e494dc57db1f228f7447 a09ae51224671d3d9e8d7014f0f4b688d1fe9508 437e99035b7b0b6e5234105a83e422887a658e96 021d7673d791bdd434183c93a315c7fcf202a6a5 6b82873b967166d08ecb085ba1295d329868f747 485ba088273666d35d65d053f8e0aca8b95f90bd 3241ce2095d45a26219dcdb9f0c53d9ec0538566; do
+            gh api -H 'Accept: application/vnd.github+json' "repos/$GH_REPO/git/blobs/$sha" --jq .content | base64 --decode > chunk.bin
+            test "$(git hash-object chunk.bin)" = "$sha"
+            cat chunk.bin >> Etichette_Collaudi_Setup.exe
+          done
+          rm chunk.bin
+          printf '%s' '{"Manifest":"eyJkb21haW4iOiJTdGFtcGFUYWdsaWFuZGktUmVjb3ZlcnktdjEiLCJ2ZXJzaW9uIjoyNDIsInByb2R1Y3QiOiJTdGFtcGFUYWdsaWFuZGkiLCJhcmNoaXRlY3R1cmUiOiJ3aW5kb3dzLWFtZDY0Iiwic2l6ZSI6NzM5MTIzMiwic2hhMjU2IjoiZTQxZTNlYTNkZmM0NDc1MWNhZGU0NjZlNjQxYWMwZmM5NDFiNTFkYzgzNzQ1NzI0YzljOThiNGJjMWNkMTcwZCJ9","Signature":"Tx8CDQ9HpDn1Nedq+nQz8MTCMvWiPLRIEZuGwU+Id1nXs0fwTdGkAXN1PyKgA80SBM5gfKN/SUbMI2Aw2CXEAA=="}' > latest.json
+          python3 - <<'PY'
+          import base64, json, pathlib
+          p = pathlib.Path('.')
+          m = json.loads((p/'latest.json').read_bytes())
+          m['Payload'] = base64.b64encode((p/'Etichette_Collaudi_Setup.exe').read_bytes()).decode('ascii')
+          (p/'v242.stupdate').write_bytes(json.dumps(m,separators=(',',':')).encode('ascii'))
+          PY
+          cat > ../SHA256SUMS <<'SUMS'
           e41e3ea3dfc44751cade466e641ac0fc941b51dc83745724c9c98b4bc1cd170d  Etichette_Collaudi_Setup.exe
           9badb033868a0cf8c71b89fbcd697a7038d6da49e42436971a20ab3c0c49ea5a  v242.stupdate
           e30a2f4ac8895dcd7b8944e1962962462c34509a1c968bb8bccef243811e4212  latest.json
           SUMS
-      - name: Crea bozza senza pubblicare
+          sha256sum --check ../SHA256SUMS
+      - name: Crea solo bozza e allega originali
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          gh release create v242 assets/Etichette_Collaudi_Setup.exe assets/v242.stupdate assets/latest.json --draft --target "$GITHUB_SHA" --title "ETICHETTE COLLAUDI 2.0 - Build 242" --notes "Bozza: pubblicare soltanto dopo collaudo Windows e verifica del canale."
+          if gh release view v242 --json isDraft --jq .isDraft > draft-state.txt 2>/dev/null; then
+            test "$(cat draft-state.txt)" = true
+          else
+            gh release create v242 assets/Etichette_Collaudi_Setup.exe assets/v242.stupdate assets/latest.json --draft --target "$GITHUB_SHA" --title "ETICHETTE COLLAUDI 2.0 - Build 242" --notes "Bozza: pubblicare soltanto dopo collaudo Windows e verifica del canale."
+          fi
+          gh release view v242 --json isDraft,assets,url
+          mkdir -p verified
+          gh release download v242 --dir verified --pattern 'Etichette_Collaudi_Setup.exe' --pattern 'v242.stupdate' --pattern 'latest.json'
+          cd verified
+          sha256sum --check ../SHA256SUMS
