@@ -1,0 +1,45 @@
+name: Copia firmata per migrazione client precedenti
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/legacy-bridge-v242.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: legacy-bridge-v242
+  cancel-in-progress: false
+jobs:
+  bridge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Prepara copia immutabile dei due asset pubblici
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir bridge && cd bridge
+          gh release download v242 --dir . --pattern latest.json --pattern v242.stupdate
+          sha256sum --check <<'SUMS'
+          9badb033868a0cf8c71b89fbcd697a7038d6da49e42436971a20ab3c0c49ea5a  v242.stupdate
+          e30a2f4ac8895dcd7b8944e1962962462c34509a1c968bb8bccef243811e4212  latest.json
+          SUMS
+          git init -b legacy-bridge-v242
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add latest.json v242.stupdate
+          git commit -m 'Immutable signed Build 242 legacy migration files'
+          gh auth setup-git
+          git remote add origin "https://github.com/$GH_REPO.git"
+          git push origin HEAD:refs/heads/legacy-bridge-v242
+          revision="$(git rev-parse HEAD)"
+          echo "BRIDGE_COMMIT=$revision"
+          cd ..
+          for name in latest.json v242.stupdate; do
+            curl --fail --silent --show-error --retry 4 --retry-all-errors --max-time 60 --output "$name" "https://raw.githubusercontent.com/$GH_REPO/$revision/$name"
+            cmp "$name" "bridge/$name"
+          done
+          echo "Raw GitHub: 2/2 byte-identical"
