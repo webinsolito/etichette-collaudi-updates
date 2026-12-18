@@ -1,0 +1,164 @@
+name: Collaudo Windows e pubblicazione 242
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/validate-v242-windows.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: validate-v242
+  cancel-in-progress: false
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Scarica bozza e verifica i file
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $assets=Join-Path $env:RUNNER_TEMP 'ec242-assets'
+          New-Item -ItemType Directory -Force $assets | Out-Null
+          gh release download v242 --dir $assets --pattern 'Etichette_Collaudi_Setup.exe' --pattern 'v242.stupdate' --pattern 'latest.json'
+          if($LASTEXITCODE -ne 0){throw 'Download bozza non riuscito'}
+          $expected=@{
+            'Etichette_Collaudi_Setup.exe'='e41e3ea3dfc44751cade466e641ac0fc941b51dc83745724c9c98b4bc1cd170d'
+            'v242.stupdate'='9badb033868a0cf8c71b89fbcd697a7038d6da49e42436971a20ab3c0c49ea5a'
+            'latest.json'='e30a2f4ac8895dcd7b8944e1962962462c34509a1c968bb8bccef243811e4212'
+          }
+          foreach($name in $expected.Keys){
+            if((Get-FileHash (Join-Path $assets $name)).Hash.ToLowerInvariant() -ne $expected[$name]){throw "Hash errato: $name"}
+          }
+          "ASSET SHA256: 3/3 OK"
+      - name: Migrazione reale Windows 238-242 e rollback isolato
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $assets=Join-Path $env:RUNNER_TEMP 'ec242-assets'
+          $oldPackage=Join-Path $assets 'v238.stupdate'
+          curl.exe --fail --silent --show-error --max-time 60 --output $oldPackage 'https://webinsolito.vercel.app/updates/stampa-tagliandi/v238.stupdate'
+          if($LASTEXITCODE -ne 0){throw 'Pacchetto storico 238 non disponibile'}
+          $old=Get-Content $oldPackage -Raw | ConvertFrom-Json
+          $oldManifest=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($old.Manifest)) | ConvertFrom-Json
+          $oldHash='57d051fdf7a418590d9068c2d8e88d5dc3e76732be68c1c47d661ac006c6b6ff'
+          if($oldManifest.version -ne 238 -or $oldManifest.sha256 -ne $oldHash){throw 'Manifesto 238 non corrispondente al riferimento'}
+          $oldBytes=[Convert]::FromBase64String($old.Payload)
+          $env:LOCALAPPDATA=Join-Path $env:RUNNER_TEMP 'ec242-isolated'
+          $env:ST_UPDATE_URL='off'
+          $root=Join-Path $env:LOCALAPPDATA 'AgenziaRaffaele/StampaTagliandiRC6'
+          $v238=Join-Path $root 'versions/238/StampaTagliandi.exe'
+          $v242=Join-Path $root 'versions/242/StampaTagliandi.exe'
+          New-Item -ItemType Directory -Force (Split-Path $v238) | Out-Null
+          [IO.File]::WriteAllBytes($v238,$oldBytes)
+          if((Get-FileHash $v238).Hash.ToLowerInvariant() -ne $oldHash){throw 'Payload 238 non valido'}
+          $launcher=Join-Path $root 'StampaTagliandi.exe'
+          Copy-Item $v238 $launcher
+          $stateFile=Join-Path $root 'state.json'
+          [IO.File]::WriteAllText($stateFile,(@{Current=@{Number=238;Hash=$oldHash};Previous=@{Number=0;Hash=''}}|ConvertTo-Json -Compress))
+          $sentinel=Join-Path $root 'qa-preservation.txt'
+          [IO.File]::WriteAllText($sentinel,'Windows CI - isolated preservation sentinel')
+          $sentinelHash=(Get-FileHash $sentinel).Hash
+          function Run-Helper([string]$path,[string]$arguments){
+            $p=Start-Process -FilePath $path -ArgumentList $arguments -PassThru
+            if(-not $p.WaitForExit(65000)){Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue;throw "Timeout: $arguments"}
+            if($p.ExitCode -ne 0){throw "Exit code $($p.ExitCode): $arguments"}
+          }
+          function Wait-App([string]$path){
+            for($i=0;$i -lt 40;$i++){
+              $p=Get-Process -Name StampaTagliandi -ErrorAction SilentlyContinue | Where-Object {$_.Path -eq $path -and $_.MainWindowHandle -ne 0} | Select-Object -First 1
+              if($p){return $p}
+              Start-Sleep -Milliseconds 500
+            }
+            throw "Finestra non rilevata: $path"
+          }
+          function Close-App([string]$path){
+            $p=Wait-App $path
+            if(-not $p.CloseMainWindow()){throw 'Chiusura finestra non riuscita'}
+            if(-not $p.WaitForExit(20000)){throw 'Chiusura pulita non riuscita'}
+          }
+          function Assert-State([int]$current,[int]$previous,[string]$hash){
+            $s=Get-Content $stateFile -Raw | ConvertFrom-Json
+            if($s.Current.Number -ne $current -or $s.Previous.Number -ne $previous -or $s.Current.Hash -ne $hash){throw 'Stato versioni non corrispondente'}
+          }
+          $newHash='e41e3ea3dfc44751cade466e641ac0fc941b51dc83745724c9c98b4bc1cd170d'
+          $package=Join-Path $assets 'v242.stupdate'
+          try {
+            Run-Helper (Join-Path $assets 'Etichette_Collaudi_Setup.exe') '--selftest'
+            'DPAPI selftest 242: OK'
+            Run-Helper $launcher '--launch'
+            $p=Wait-App $v238
+            "Avvio 238: $($p.MainWindowTitle)"
+            Close-App $v238
+            Run-Helper $launcher ('--apply "'+$package+'" 0')
+            Assert-State 242 238 $newHash
+            $p=Wait-App $v242
+            if($p.MainWindowTitle -notmatch 'ETICHETTE COLLAUDI.*242'){throw 'Titolo Build 242 non valido'}
+            if((Get-FileHash $v242).Hash.ToLowerInvariant() -ne $newHash){throw 'Payload installato errato'}
+            'Aggiornamento firmato 238 -> 242 e avvio: OK'
+            $marker=Join-Path $root 'integration.sha256'
+            for($i=0;$i -lt 40;$i++){
+              if((Test-Path $marker) -and (Get-Content $marker -Raw) -eq ("242:"+$newHash)){break}
+              Start-Sleep -Milliseconds 500
+            }
+            if(!(Test-Path $marker) -or (Get-Content $marker -Raw) -ne ("242:"+$newHash)){throw 'Integrazione launcher non confermata'}
+            $shortcut=Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'ETICHETTE COLLAUDI.lnk'
+            if(!(Test-Path $shortcut)){throw 'Collegamento nuovo assente'}
+            $sh=New-Object -ComObject WScript.Shell
+            $lnk=$sh.CreateShortcut($shortcut)
+            if($lnk.TargetPath -ne $launcher){throw 'Destinazione collegamento errata'}
+            if((Get-FileHash $launcher).Hash.ToLowerInvariant() -ne $newHash){throw 'Launcher non aggiornato'}
+            'Nuovo nome, collegamento e launcher: OK'
+            Close-App $v242
+            Run-Helper $launcher '--rollback 0'
+            Assert-State 238 242 $oldHash
+            $null=Wait-App $v238
+            Close-App $v238
+            'Rollback 242 -> 238: OK'
+            Run-Helper $launcher ('--apply "'+$package+'" 0')
+            Assert-State 242 238 $newHash
+            $null=Wait-App $v242
+            Close-App $v242
+            if((Get-FileHash $sentinel).Hash -ne $sentinelHash){throw 'File di prova alterato'}
+            'Ripristino aggiornamento 242 e conservazione file di prova: OK'
+          } finally {
+            Get-Process -Name StampaTagliandi -ErrorAction SilentlyContinue | Where-Object {$_.Path -like "$root*"} | Stop-Process -Force -ErrorAction SilentlyContinue
+          }
+  publish:
+    needs: windows
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Pubblica solo dopo collaudo Windows riuscito
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release view v242 --json isDraft,assets > release.json
+          python3 - <<'PY'
+          import json
+          r=json.load(open('release.json'))
+          expected={'Etichette_Collaudi_Setup.exe':'sha256:e41e3ea3dfc44751cade466e641ac0fc941b51dc83745724c9c98b4bc1cd170d','v242.stupdate':'sha256:9badb033868a0cf8c71b89fbcd697a7038d6da49e42436971a20ab3c0c49ea5a','latest.json':'sha256:e30a2f4ac8895dcd7b8944e1962962462c34509a1c968bb8bccef243811e4212'}
+          actual={a['name']:a['digest'] for a in r['assets']}
+          assert r['isDraft'] and actual==expected
+          PY
+          gh release edit v242 --draft=false --latest --notes "Build 242: canale aggiornamenti GitHub, nuovo nome ETICHETTE COLLAUDI e icona. Collaudo Windows automatizzato completato. Migrazione iniziale da installazioni precedenti necessaria."
+      - name: Verifica accesso pubblico e impronte
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in Etichette_Collaudi_Setup.exe v242.stupdate latest.json; do
+            curl --fail --silent --show-error --location --retry 3 --max-time 90 --proto '=https' --proto-redir '=https' --output "$name" "https://github.com/$GH_REPO/releases/latest/download/$name"
+          done
+          sha256sum --check <<'SUMS'
+          e41e3ea3dfc44751cade466e641ac0fc941b51dc83745724c9c98b4bc1cd170d  Etichette_Collaudi_Setup.exe
+          9badb033868a0cf8c71b89fbcd697a7038d6da49e42436971a20ab3c0c49ea5a  v242.stupdate
+          e30a2f4ac8895dcd7b8944e1962962462c34509a1c968bb8bccef243811e4212  latest.json
+          SUMS
